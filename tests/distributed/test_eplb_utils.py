@@ -600,7 +600,9 @@ class _PlannedEplbTestModel(_EplbTestModel):
         return self._initial
 
 
-def _add_planned_model(monkeypatch, initial: torch.Tensor | None):
+def _planned_eplb_state(
+    monkeypatch, initial: torch.Tensor | None, **eplb_kwargs
+) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
     )
@@ -610,7 +612,13 @@ def _add_planned_model(monkeypatch, initial: torch.Tensor | None):
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            **{
+                "window_size": 4,
+                "step_interval": 8,
+                "use_async": False,
+                "communicator": "torch_gloo",
+                **eplb_kwargs,
+            }
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -626,7 +634,11 @@ def _add_planned_model(monkeypatch, initial: torch.Tensor | None):
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
     state.add_model(_PlannedEplbTestModel(initial), model_config)
-    return state.model_states[hash_config_cached(model_config)]
+    return state, state.model_states[hash_config_cached(model_config)]
+
+
+def _add_planned_model(monkeypatch, initial: torch.Tensor | None):
+    return _planned_eplb_state(monkeypatch, initial)[1]
 
 
 def test_add_model_uses_model_initial_placement(monkeypatch):
@@ -659,3 +671,57 @@ def test_add_model_without_initial_placement_keeps_default(monkeypatch):
 def test_add_model_rejects_bad_initial_placement(monkeypatch, initial):
     with pytest.raises(ValueError, match="initial_physical_to_logical_map"):
         _add_planned_model(monkeypatch, initial)
+
+
+class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
+    """Moves experts 1 and 2 across the two ranks in every layer."""
+
+    def rebalance_experts(
+        self,
+        stats: EplbStats,
+        old_global_expert_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert old_global_expert_indices is not None
+        return old_global_expert_indices[:, [0, 2, 1, 3, 4, 5]]
+
+
+def test_sync_rearrange_migrates_layers_in_chunks(monkeypatch):
+    state, model_state = _planned_eplb_state(monkeypatch, None, layers_per_chunk=1)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: False)
+    calls: list[tuple[list, list, int]] = []
+
+    def rearrange_weights(old_map, new_map, weights, *args):
+        calls.append((old_map.tolist(), new_map.tolist(), len(weights)))
+
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    state.policy = _SwapMiddleExpertsPolicy()
+    old = [0, 1, 2, 3, 0, 1]
+    new = [0, 2, 1, 3, 0, 1]
+
+    # The rearrangement step migrates and commits only the first layer.
+    state.rearrange()
+    assert calls == [([old], [new], 1)]
+    assert model_state.physical_to_logical_map.tolist() == [new, old]
+    assert model_state.pending_physical_to_logical_map is not None
+
+    # The next step migrates the last layer and restarts the interval.
+    state.expert_rearrangement_step = 5
+    state.step()
+    assert calls[1] == ([old], [new], 1)
+    assert model_state.physical_to_logical_map.tolist() == [new, new]
+    assert model_state.logical_replica_count.tolist() == [[2, 2, 1, 1]] * 2
+    assert model_state.pending_physical_to_logical_map is None
+    assert state.expert_rearrangement_step == 0
+
+    # Nothing is pending, so later steps migrate nothing.
+    state.step()
+    assert len(calls) == 2
+
+
+def test_layers_per_chunk_requires_sync_eplb(monkeypatch):
+    with pytest.raises(ValueError, match="layers_per_chunk"):
+        _planned_eplb_state(monkeypatch, None, layers_per_chunk=1, use_async=True)
