@@ -25,6 +25,8 @@ beside 96 decodes reached 16.7 GiB (8 GiB of it reserved but unallocated) and
 failed to allocate wq_b's 2 GiB output.
 """
 
+import os
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -40,6 +42,52 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 MODEL_STEP_SIZES = (1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768)
+
+
+
+# --- DEBUG (OOM investigation): per-phase memory and a min-free sampler. ---
+_DBG_GIB = float(1 << 30)
+
+
+class _FreeSampler:
+    """Samples hipMemGetInfo every 20 ms; tracks the lowest free memory."""
+
+    def __init__(self, device) -> None:
+        self.device = device
+        self.min_free = None
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        torch.cuda.set_device(self.device)
+        while not self.stop.is_set():
+            free, _ = torch.cuda.mem_get_info()
+            if self.min_free is None or free < self.min_free:
+                self.min_free = free
+            time.sleep(0.02)
+
+    def take(self) -> float:
+        """Lowest free GiB since the last take."""
+        v, self.min_free = self.min_free, None
+        return float("nan") if v is None else v / _DBG_GIB
+
+
+def _dbg_mem(tag: str, rank: int, sampler: "_FreeSampler | None", t0: float) -> None:
+    free, total = torch.cuda.mem_get_info()
+    alloc = torch.cuda.memory_allocated()
+    res = torch.cuda.memory_reserved()
+    peak_a = torch.cuda.max_memory_allocated()
+    peak_r = torch.cuda.max_memory_reserved()
+    logger.info(
+        "AKRMEM dp%d %-28s t=%6.1f free=%.2f used=%.2f alloc=%.2f reserved=%.2f "
+        "nontorch=%.2f peak_alloc=%.2f peak_reserved=%.2f min_free=%.2f",
+        rank, tag, time.perf_counter() - t0, free / _DBG_GIB, (total - free) / _DBG_GIB,
+        alloc / _DBG_GIB, res / _DBG_GIB, (total - free - res) / _DBG_GIB,
+        peak_a / _DBG_GIB, peak_r / _DBG_GIB,
+        sampler.take() if sampler is not None else float("nan"),
+    )
+    torch.cuda.reset_peak_memory_stats()
 
 
 def gemm_sizes(max_m: int, floor: int) -> list[int]:
@@ -81,9 +129,13 @@ def _linear_groups(models: list[torch.nn.Module]) -> list[torch.nn.Module]:
     return list(seen.values())
 
 
-def _warm_linears(layers: list[torch.nn.Module], sizes: list[int], device) -> int:
+def _warm_linears(
+    layers: list[torch.nn.Module], sizes: list[int], device, dbg=None
+) -> int:
     calls = 0
-    for layer in layers:
+    for li, layer in enumerate(layers):
+        if dbg is not None:
+            dbg(f"linear {li}/{len(layers)} k={getattr(layer, 'input_size', '?')}")
         k = int(getattr(layer, "input_size_per_partition", layer.input_size))
         x = torch.randn(sizes[-1], k, dtype=torch.bfloat16, device=device) * 0.1
         for m in sizes:
@@ -160,19 +212,46 @@ def prefill_warmup(worker: "Worker") -> None:
         models.append(draft)
     layers = _linear_groups(models)
     sizes = gemm_sizes(max_m, floor)
+    rank = worker.vllm_config.parallel_config.data_parallel_rank
+    snap_dir = os.environ.get("AKR_MEM_SNAPSHOT_DIR")
+    if snap_dir:
+        torch.cuda.memory._record_memory_history(max_entries=300000)
+    sampler = _FreeSampler(worker.device)
+
+    def dbg(tag: str) -> None:
+        torch.accelerator.synchronize()
+        _dbg_mem(tag, rank, sampler, start)
+
+    torch.cuda.reset_peak_memory_stats()
+    dbg(f"start sizes={len(sizes)} layers={len(layers)}")
     calls = 0
-    if sizes:
-        calls = _warm_linears(layers, sizes, worker.device)
-        calls += _warm_wo_a(models, sizes, worker.device)
-    torch.accelerator.synchronize()
-    gemm_end = time.perf_counter()
-    steps = model_sizes(max_m, floor)
-    for n in steps:
-        runner._dummy_run(
-            n, skip_eplb=True, randomize_inputs=worker.randomize_dummy_inputs
-        )
-    torch.accelerator.synchronize()
-    torch.accelerator.empty_cache()
+    try:
+        if sizes:
+            calls = _warm_linears(layers, sizes, worker.device, dbg)
+            dbg("linears done")
+            calls += _warm_wo_a(models, sizes, worker.device)
+            dbg("wo_a done")
+        torch.accelerator.synchronize()
+        gemm_end = time.perf_counter()
+        steps = model_sizes(max_m, floor)
+        for n in steps:
+            runner._dummy_run(
+                n, skip_eplb=True, randomize_inputs=worker.randomize_dummy_inputs
+            )
+            dbg(f"model step {n}")
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+        dbg("end (after empty_cache)")
+    except Exception:
+        if snap_dir:
+            torch.cuda.memory._dump_snapshot(f"{snap_dir}/dp{rank}_oom.pickle")
+        logger.exception("AKRMEM dp%d prefill warm-up failed", rank)
+        raise
+    finally:
+        sampler.stop.set()
+        if snap_dir:
+            torch.cuda.memory._dump_snapshot(f"{snap_dir}/dp{rank}_end.pickle")
+            torch.cuda.memory._record_memory_history(enabled=None)
     logger.info(
         "amd_kernels prefill warm-up: %d GEMM calls (%d linear groups, %d M "
         "buckets) in %.1fs, model steps %s in %.1fs",
