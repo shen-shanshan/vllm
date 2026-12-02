@@ -60,7 +60,7 @@ class SyncedDPState(NamedTuple):
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
+EPLBPolicyOption = Literal["default", "lpt_2d"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -238,7 +238,9 @@ class EPLBConfig:
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
+    balances decode steps' and prefill-carrying steps' expert load as two
+    objectives and moves only the layers it improves.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None

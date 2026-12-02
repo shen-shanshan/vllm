@@ -22,7 +22,12 @@ from vllm.distributed.eplb.eplb_state import (
     EplbState,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.distributed.eplb.policy import (
+    AbstractEplbPolicy,
+    EplbStats,
+    Lpt2dEplbPolicy,
+    PhasedEplbStats,
+)
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
@@ -833,3 +838,77 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+class _PhasedSpyPolicy(Lpt2dEplbPolicy):
+    def __init__(self):
+        self.stats: list[EplbStats] = []
+
+    def rebalance_experts(
+        self,
+        stats: EplbStats,
+        old_global_expert_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.stats.append(stats)
+        assert old_global_expert_indices is not None
+        return old_global_expert_indices
+
+
+def test_lpt_2d_rearrange_splits_prefill_load(monkeypatch):
+    """The window's prefill-carrying steps reach the policy apart; an unchanged
+    placement migrates nothing."""
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            policy="lpt_2d",
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    state = EplbState(parallel_config, torch.device("cpu"))
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    rearrange_weights = MagicMock()
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model_config = _EplbTestModelConfig("target")
+    state.add_model(model, model_config)
+    policy = _PhasedSpyPolicy()
+    state.policy = policy
+    model_state = state.model_states[hash_config_cached(model_config)]
+
+    # A decode step, then a prefill-carrying one, through the recording path.
+    for has_prefill, load in ((False, [1, 2, 3, 4]), (True, [10, 0, 0, 20])):
+        state.set_step_kind(has_prefill)
+        model_state.expert_load_pass.copy_(torch.tensor([load]))
+        monkeypatch.setattr(state, "_should_record_current_step", lambda **kw: True)
+        state.expert_rearrangement_step = 0
+        state.step()
+
+    state.rearrange()
+
+    (stats,) = policy.stats
+    assert isinstance(stats, PhasedEplbStats)
+    assert stats.global_expert_load_window.tolist() == [[11, 2, 3, 24]]
+    assert stats.prefill_expert_load_window.tolist() == [[10, 0, 0, 20]]
+    assert not rearrange_weights.called

@@ -54,7 +54,13 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    EplbStats,
+    Lpt2dEplbPolicy,
+    PhasedEplbStats,
+)
 from .rebalance_execute import (
     AsyncEplbLayerResult,
     copy_rows,
@@ -450,6 +456,12 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
+        self.step_has_prefill: bool = False
+        """Whether the coming step schedules prefill tokens on this rank; set
+        by the model runner before the forward (`set_step_kind`)."""
+        self.expert_load_window_has_prefill: list[bool] = []
+        """Per load-window slot, whether its step scheduled prefill tokens on
+        this rank."""
         self.rearrange_event: CpuGpuEvent = CpuGpuEvent()
         """
         Event to signal when a new rearrangement is needed for the async thread.
@@ -748,6 +760,11 @@ class EplbState:
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
                 tensors[i].fill_(val)
 
+    def set_step_kind(self, has_prefill: bool) -> None:
+        """Record whether the coming step schedules prefill tokens on this rank,
+        so the load window can tell prefill-carrying steps from decode steps."""
+        self.step_has_prefill = has_prefill
+
     def step(
         self,
         is_dummy: bool = False,
@@ -846,7 +863,9 @@ class EplbState:
                 )
 
         # Update the expert load sliding window
-        if not is_dummy:
+        if is_dummy:
+            self.step_has_prefill = False
+        else:
             should_record = self._should_record_current_step(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
@@ -856,6 +875,10 @@ class EplbState:
                     eplb_model_state.expert_load_pass.zero_()
 
             if should_record:
+                has_prefill = self.expert_load_window_has_prefill
+                if len(has_prefill) != self.expert_load_window_size:
+                    has_prefill[:] = [False] * self.expert_load_window_size
+                has_prefill[self.expert_load_window_step] = self.step_has_prefill
                 self.expert_load_window_step += 1
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
@@ -1121,6 +1144,14 @@ class EplbState:
 
         # Map the physical expert load to global logical experts
         global_expert_load_windows = []
+        # The prefill-carrying steps' share, for a policy that balances it apart.
+        phased = (
+            isinstance(self.policy, Lpt2dEplbPolicy)
+            and not use_last_expert_load
+            and not is_profile
+            and not self.is_async
+        )
+        prefill_expert_load_windows: list[torch.Tensor] = []
         for eplb_model_state in self.model_states.values():
             if use_last_expert_load:
                 # Distribute rank 0's saved counts through the existing all-reduce.
@@ -1152,8 +1183,23 @@ class EplbState:
 
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
             global_expert_load_windows.append(global_expert_load_window)
+            if phased:
+                has_prefill = torch.zeros(
+                    self.expert_load_window_size, dtype=torch.bool
+                )
+                recorded = self.expert_load_window_has_prefill
+                if len(recorded) == self.expert_load_window_size:
+                    has_prefill = torch.tensor(recorded, dtype=torch.bool)
+                has_prefill = has_prefill.to(logical_expert_load_window.device)
+                prefill_expert_load_windows.append(
+                    logical_expert_load_window[has_prefill, :, :-1].sum(dim=0)
+                )
         # Perform all-reduce to get the expert load across all ranks for each model
         global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
+        if phased:
+            prefill_expert_load_windows = self._allreduce_list(
+                prefill_expert_load_windows
+            )
 
         # TODO(bowen): Treat differently for prefill and decode nodes
         if rank_mapping is not None and len(rank_mapping) == ep_group.size():
@@ -1178,8 +1224,8 @@ class EplbState:
             )
 
         # Get new expert mappings
-        for eplb_model_state, global_expert_load_window in zip(
-            self.model_states.values(), global_expert_load_windows
+        for model_index, (eplb_model_state, global_expert_load_window) in enumerate(
+            zip(self.model_states.values(), global_expert_load_windows)
         ):
             model = eplb_model_state.model
             num_replicas = model.num_physical_experts
@@ -1197,19 +1243,49 @@ class EplbState:
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
+                    stats: EplbStats
+                    if phased:
+                        stats = PhasedEplbStats(
+                            global_expert_load_window=load_window_cpu,
+                            num_replicas=num_replicas,
+                            num_groups=num_groups,
+                            num_nodes=num_nodes,
+                            num_gpus=num_gpus,
+                            prefill_expert_load_window=prefill_expert_load_windows[
+                                model_index
+                            ].cpu(),
+                        )
+                    else:
+                        stats = EplbStats(
+                            global_expert_load_window=load_window_cpu,
+                            num_replicas=num_replicas,
+                            num_groups=num_groups,
+                            num_nodes=num_nodes,
+                            num_gpus=num_gpus,
+                        )
                 new_physical_to_logical_map = self.policy.rebalance_experts(
-                    EplbStats(
-                        global_expert_load_window=load_window_cpu,
-                        num_replicas=num_replicas,
-                        num_groups=num_groups,
-                        num_nodes=num_nodes,
-                        num_gpus=num_gpus,
-                    ),
-                    old_physical_to_logical_map,
+                    stats, old_physical_to_logical_map
                 )
 
                 skip_rearrange = False
-                if (
+                if getattr(self.policy, "gates_layers", False):
+                    # The policy kept the layers it could not improve itself.
+                    skip_rearrange = not is_profile and torch.equal(
+                        new_physical_to_logical_map, old_physical_to_logical_map
+                    )
+                    if is_main_rank and not is_profile:
+                        moved = (
+                            (new_physical_to_logical_map != old_physical_to_logical_map)
+                            .any(dim=1)
+                            .sum()
+                        )
+                        logger.info(
+                            "[EPLB] %d of %d layers improve; %s",
+                            int(moved),
+                            new_physical_to_logical_map.shape[0],
+                            "skip rearrange" if skip_rearrange else "rearranging",
+                        )
+                elif (
                     current_platform.is_rocm()
                     and not is_profile
                     and rank_mapping is None
