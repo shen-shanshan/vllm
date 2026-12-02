@@ -43,11 +43,46 @@ def is_draft(model: torch.nn.Module) -> bool:
     return hasattr(getattr(model, "model", None), "markov_head")
 
 
+def _debug_wrap_amd_kernels_warm_up() -> None:
+    """DEBUG (OOM investigation): torch cache growth of each amd_kernels entry
+    warm-up."""
+    from amd_kernels import warm_up
+
+    if getattr(warm_up._warm, "_akrmem", False):
+        return
+    orig = warm_up._warm
+    gib = float(1 << 30)
+
+    def wrapped(spec, key, *args, **kwargs):
+        torch.accelerator.synchronize()
+        r0 = torch.accelerator.memory_reserved()
+        torch.accelerator.reset_peak_memory_stats()
+        t0 = __import__("time").perf_counter()
+        try:
+            return orig(spec, key, *args, **kwargs)
+        finally:
+            torch.accelerator.synchronize()
+            free, _ = torch.cuda.mem_get_info()
+            logger.info(
+                "AKRKW %s mode=%s reserved %.2f->%.2f peak_reserved=%.2f "
+                "peak_alloc=%.2f free=%.2f t=%.1f",
+                key[0], key[1], r0 / gib,
+                torch.accelerator.memory_reserved() / gib,
+                torch.accelerator.max_memory_reserved() / gib,
+                torch.accelerator.max_memory_allocated() / gib,
+                free / gib, __import__("time").perf_counter() - t0,
+            )
+
+    wrapped._akrmem = True
+    warm_up._warm = wrapped
+
+
 def run_post_load(model: torch.nn.Module) -> None:
     global loaded
     if not akr_config.routes():
         return
     loaded = True
+    _debug_wrap_amd_kernels_warm_up()
     # allocate fp32 unless a kernel asks for another dtype explicitly
     prev = torch.get_default_dtype()
     torch.set_default_dtype(torch.float32)

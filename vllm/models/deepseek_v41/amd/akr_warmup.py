@@ -138,12 +138,12 @@ def _warm_linears(
             dbg(f"linear {li}/{len(layers)} k={getattr(layer, 'input_size', '?')}")
         k = int(getattr(layer, "input_size_per_partition", layer.input_size))
         x = torch.randn(sizes[-1], k, dtype=torch.bfloat16, device=device) * 0.1
-        for m in sizes:
+        for m in sorted(sizes, reverse=True):
             try:
                 layer.quant_method.apply(layer, x[:m], bias=None)
             except Exception as e:
                 logger.debug("prefill warm-up skips %s: %s", type(layer).__name__, e)
-                break
+                continue
             calls += 1
     return calls
 
@@ -174,7 +174,7 @@ def _warm_wo_a(models: list[torch.nn.Module], sizes: list[int], device) -> int:
             s = torch.full(
                 (sizes[-1], width // 32), 127, dtype=torch.uint8, device=device
             )
-            for m in sizes:
+            for m in sorted(sizes, reverse=True):
                 rocm_mxfp8_wo_a_bmm(a[:m], s[:m], wo_a, groups, rank)
                 calls += 1
     return calls
